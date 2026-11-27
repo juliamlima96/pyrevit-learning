@@ -53,7 +53,7 @@ from System import Array, String, Object
 
 from Autodesk.Revit.DB import (
     Transaction, StorageType, FilteredElementCollector,
-    ElementIsElementTypeFilter, BuiltInCategory
+    ElementIsElementTypeFilter, BuiltInCategory, Material
 )
 from pyrevit import revit
 doc   = revit.doc
@@ -451,9 +451,61 @@ def write_param(p, value):
         if st == StorageType.String:    p.Set(value)
         elif st == StorageType.Double:  p.Set(float(value))
         elif st == StorageType.Integer: p.Set(int(float(value)))
+        else: return False
         return True
     except:
         return False
+
+# =============================================================================
+#  COLUNAS ESPECIAIS: ID / Family / Type
+# =============================================================================
+# "ID"     -> ElementId do elemento (pode ser usado como chave)
+# "Family" -> renomeia a Familia do elemento (identificado pela coluna ID)
+# "Type"   -> renomeia o Tipo do elemento (identificado pela coluna ID)
+COL_ID   = "ID"
+COL_FAM  = "Family"
+COL_TIPO = "Type"
+
+def _is_col(nome, alvo):
+    """Compara nome de coluna ignorando espacos e maiusculas."""
+    if not nome: return False
+    return "".join(nome.split()).lower() == alvo.lower()
+
+def _is_col_especial(nome):
+    return _is_col(nome, COL_FAM) or _is_col(nome, COL_TIPO)
+
+def _norm_id(valor):
+    """'123456', '123456.0', ' 123456 ' -> '123456'. Invalido -> ''."""
+    try:
+        s = "{}".format(valor).strip()
+        if not s: return ""
+        return str(int(float(s)))
+    except:
+        return ""
+
+def _is_material(el):
+    return isinstance(el, Material)
+
+def _objeto_tipo(el):
+    """Objeto cujo Name e o 'Type' do elemento (o proprio Material, ou o ElementType)."""
+    if _is_material(el): return el
+    return get_element_type_obj(el)
+
+def nome_familia(el):
+    if _is_material(el): return ""
+    t = get_element_type_obj(el)
+    if not t: return ""
+    try:
+        return t.FamilyName or ""
+    except:
+        return ""
+
+def nome_tipo(el):
+    t = _objeto_tipo(el)
+    try:
+        return (t.Name or "") if t else ""
+    except:
+        return ""
 
 # =============================================================================
 #  MODELOS DE DADOS
@@ -1105,6 +1157,36 @@ class SyncWindow(Window):
             return self._cabecalhos[idx]
         return None
 
+    def _get_id_idx(self):
+        """Indice da coluna 'ID' no Excel, ou None."""
+        for i, cab in enumerate(self._cabecalhos):
+            if _is_col(cab, COL_ID): return i
+        return None
+
+    def _valor_chave(self, el, chave, params=None):
+        """Valor da chave no Revit. Se a chave for 'ID' usa o ElementId."""
+        if _is_col(chave, COL_ID):
+            return str(el.Id.IntegerValue)
+        if params is None: params = get_all_params(el)
+        p = params.get(chave)
+        if not p:
+            chave_norm = "".join(chave.split())
+            for k, v in params.items():
+                if "".join(k.split()) == chave_norm:
+                    p = v; break
+        return read_param(p).strip() if p else ""
+
+    def _valor_chave_excel(self, linha, chave, chave_idx):
+        if chave_idx >= len(linha): return ""
+        if _is_col(chave, COL_ID): return _norm_id(linha[chave_idx])
+        return linha[chave_idx].strip()
+
+    def _separar_mapa(self, mapa):
+        """Divide o mapeamento em (parametros normais, colunas Family/Type)."""
+        normais   = [(i, n) for i, n in mapa if not _is_col_especial(n)]
+        especiais = [(i, n) for i, n in mapa if _is_col_especial(n)]
+        return normais, especiais
+
     def _atualizar_grid_params(self):
         if not self._cabecalhos:
             self.grid_params.ItemsSource = None
@@ -1116,13 +1198,18 @@ class SyncWindow(Window):
         params_revit_norm = {"".join(n.split()): n for n in params_revit}
         chave        = self._get_chave_col()
         prev         = {p.Nome: p.Checked for p in self._param_items}
+        tem_id       = self._get_id_idx() is not None
 
         self._param_items = []
         for cab in self._cabecalhos:
             if not cab: continue
             e_chave  = (cab == chave)
             cab_norm = "".join(cab.split())
-            match    = cab_norm in params_revit_norm
+            if _is_col_especial(cab):
+                # Family / Type: renomeacao via coluna ID
+                match = tem_id
+            else:
+                match = cab_norm in params_revit_norm
             checked  = prev.get(cab, False)
             self._param_items.append(ParamItem(cab, match, chave=e_chave, checked=checked))
 
@@ -1316,87 +1403,202 @@ class SyncWindow(Window):
         mapa      = self._get_mapeamento_selecionado()
         elems     = self._get_elems_selecionados()
         chave_idx = self._cabecalhos.index(chave)
+        mapa, especiais = self._separar_mapa(mapa)
 
-        # Construir set de codigos Revit validos para filtrar o Excel
-        revit_keys = set()
-        for el in elems:
-            p_el = get_all_params(el).get(chave)
-            if p_el:
-                v = read_param(p_el).strip()
-                if v: revit_keys.add(v)
-        # Varrer TODAS as linhas do Excel
-        # So usa linhas cujo valor na coluna chave existe no Revit
-        # Assim titulos, cabecalhos e linhas vazias sao ignorados automaticamente
         excel_dict = {}
-        for linha in self._linhas:
-            if chave_idx >= len(linha): continue
-            key = linha[chave_idx].strip()
-            if not key or key not in revit_keys: continue
-            row = {}
-            for col_idx, col_name in mapa:
-                row[col_name] = linha[col_idx] if col_idx < len(linha) else ""
-            excel_dict[key] = row
+        if mapa:
+            # Construir set de codigos Revit validos para filtrar o Excel
+            revit_keys = set()
+            for el in elems:
+                v = self._valor_chave(el, chave)
+                if v: revit_keys.add(v)
+            # Varrer TODAS as linhas do Excel
+            # So usa linhas cujo valor na coluna chave existe no Revit
+            # Assim titulos, cabecalhos e linhas vazias sao ignorados automaticamente
+            for linha in self._linhas:
+                key = self._valor_chave_excel(linha, chave, chave_idx)
+                if not key or key not in revit_keys: continue
+                row = {}
+                for col_idx, col_name in mapa:
+                    row[col_name] = linha[col_idx] if col_idx < len(linha) else ""
+                excel_dict[key] = row
 
         ok = 0; skip = 0; erros = 0
+        r_ok = 0; r_skip = 0; r_erros = 0
         t = Transaction(doc, "Sync Excel -> Revit")
         t.Start()
         try:
-            for el in elems:
-                params      = get_all_params(el)
-                # Mapa normalizado: sem espacos -> parametro real
-                params_norm = {"".join(k.split()): v for k, v in params.items()}
-                p_chave     = params.get(chave) or params_norm.get("".join(chave.split()))
-                if not p_chave: skip += 1; continue
-                chave_val = read_param(p_chave).strip()
-                if chave_val not in excel_dict:
-                    skip += 1; continue
-                row = excel_dict[chave_val]
-                for col_name, valor in row.items():
-                    col_norm = "".join(col_name.split())
-                    p = params.get(col_name) or params_norm.get(col_norm)
-                    if write_param(p, valor): ok += 1
-                    else:
-                        erros += 1
-                        self._log("ERROR: [{}] {} -> read-only".format(chave_val, col_name))
+            if mapa:
+                for el in elems:
+                    params      = get_all_params(el)
+                    # Mapa normalizado: sem espacos -> parametro real
+                    params_norm = {"".join(k.split()): v for k, v in params.items()}
+                    chave_val   = self._valor_chave(el, chave, params)
+                    if not chave_val or chave_val not in excel_dict:
+                        skip += 1; continue
+                    row = excel_dict[chave_val]
+                    for col_name, valor in row.items():
+                        col_norm = "".join(col_name.split())
+                        p = params.get(col_name) or params_norm.get(col_norm)
+                        if write_param(p, valor): ok += 1
+                        else:
+                            erros += 1
+                            self._log("ERROR: [{}] {} -> read-only".format(chave_val, col_name))
+            if especiais:
+                r_ok, r_skip, r_erros = self._renomear_familia_tipo(elems, especiais)
             t.Commit()
         except Exception as ex:
             t.RollbackIfNotCommitted()
             MessageBox.Show("Error:\n" + str(ex), "Error", MessageBoxButton.OK, MessageBoxImage.Error)
             return
 
-        self._log("--- Excel->Revit: {} OK | {} skipped | {} errors ---".format(ok, skip, erros))
-        self._status("Excel->Revit: {} parameters updated".format(ok))
+        if mapa:
+            self._log("--- Excel->Revit: {} OK | {} skipped | {} errors ---".format(ok, skip, erros))
+        if especiais:
+            self._log("--- Rename Family/Type: {} renamed | {} unchanged | {} errors ---".format(
+                r_ok, r_skip, r_erros))
+            self._refrescar_nomes()
+        self._status("Excel->Revit: {} parameters updated | {} names changed".format(ok, r_ok))
+
+    def _renomear_familia_tipo(self, elems, especiais):
+        """
+        Renomeia Familia e/ou Tipo dos elementos selecionados.
+        O elemento e encontrado pela coluna 'ID' do Excel (ElementId).
+        Corre DENTRO da transacao ja aberta.
+        Devolve (renomeados, inalterados, erros).
+        """
+        id_idx   = self._get_id_idx()
+        fam_idx  = next((i for i, n in especiais if _is_col(n, COL_FAM)), None)
+        tipo_idx = next((i for i, n in especiais if _is_col(n, COL_TIPO)), None)
+        if id_idx is None:
+            self._log("ERROR: no 'ID' column in Excel - Family/Type not changed")
+            return 0, 0, 1
+
+        def cel(linha, idx):
+            if idx is None or idx >= len(linha): return ""
+            return (linha[idx] or "").strip()
+
+        # Linhas do Excel indexadas pelo ID
+        excel_por_id = {}
+        for linha in self._linhas:
+            if id_idx >= len(linha): continue
+            eid = _norm_id(linha[id_idx])
+            if eid: excel_por_id[eid] = linha
+
+        # Pedidos de renomeacao agrupados por objeto (varias instancias
+        # partilham o mesmo Tipo/Familia -> renomear uma so vez)
+        pedidos_tipo = {}; pedidos_fam = {}; conflitos = set()
+        erros = 0
+
+        def pedir(pedidos, obj, novo, eid, rotulo):
+            k = (rotulo, obj.Id.IntegerValue)
+            if k in pedidos and pedidos[k][1] != novo:
+                if k not in conflitos:
+                    self._log("ERROR: {} '{}' has different names in Excel ('{}' ID {} vs '{}' ID {})".format(
+                        rotulo, obj.Name, pedidos[k][1], pedidos[k][2], novo, eid))
+                conflitos.add(k)
+                return
+            pedidos.setdefault(k, (obj, novo, eid))
+
+        for el in elems:
+            eid   = str(el.Id.IntegerValue)
+            linha = excel_por_id.get(eid)
+            if linha is None: continue
+
+            novo_tipo = cel(linha, tipo_idx)
+            if novo_tipo:
+                obj_t = _objeto_tipo(el)
+                if obj_t is None:
+                    self._log("ERROR: [ID {}] element has no Type".format(eid)); erros += 1
+                else:
+                    pedir(pedidos_tipo, obj_t, novo_tipo, eid, "Type")
+
+            novo_fam = cel(linha, fam_idx)
+            if novo_fam and not _is_material(el):
+                obj_t = get_element_type_obj(el)
+                fam   = getattr(obj_t, "Family", None) if obj_t else None
+                if fam is None:
+                    # Familias de sistema (Walls, Floors...) nao podem ser renomeadas
+                    if novo_fam != nome_familia(el):
+                        self._log("ERROR: [ID {}] system family '{}' cannot be renamed".format(
+                            eid, nome_familia(el)))
+                        erros += 1
+                else:
+                    pedir(pedidos_fam, fam, novo_fam, eid, "Family")
+
+        ok = 0; skip = 0
+        # Familias primeiro, depois tipos
+        for pedidos in (pedidos_fam, pedidos_tipo):
+            for k, (obj, novo, eid) in pedidos.items():
+                if k in conflitos:
+                    erros += 1; continue
+                antigo = obj.Name
+                if antigo == novo:
+                    skip += 1; continue
+                try:
+                    obj.Name = novo
+                    ok += 1
+                    self._log("[ID {}] {}: '{}' -> '{}'".format(eid, k[0], antigo, novo))
+                except Exception as ex:
+                    erros += 1
+                    self._log("ERROR: [ID {}] {} '{}' -> '{}': {}".format(eid, k[0], antigo, novo, ex))
+        return ok, skip, erros
+
+    def _refrescar_nomes(self):
+        """Atualiza nomes no grid de elementos depois de renomear."""
+        for ei in self._master_items:
+            try:
+                ei.Nome    = get_elem_display_name(ei.Categoria, ei.elem)
+                ei.Familia = get_elem_familia_nome(ei.Categoria, ei.elem)
+                ei.Tipo    = get_elem_tipo_nome(ei.Categoria, ei.elem)
+            except:
+                pass
+        self._atualizar_view()
 
     def _on_revit_to_excel(self, sender, e):
         chave     = self._get_chave_col()
         mapa      = self._get_mapeamento_selecionado()
         elems     = self._get_elems_selecionados()
         chave_idx = self._cabecalhos.index(chave)
+        mapa, especiais = self._separar_mapa(mapa)
+        id_idx    = self._get_id_idx()
 
         revit_dict = {}
+        id_dict    = {}
         for el in elems:
             params    = get_all_params(el)
-            p_chave   = params.get(chave)
-            if not p_chave: continue
-            chave_val = read_param(p_chave).strip()
-            if not chave_val: continue
-            row = {}
-            for col_idx, col_name in mapa:
-                p = params.get(col_name)
-                row[col_name] = read_param(p) if p else ""
-            revit_dict[chave_val] = row
+            chave_val = self._valor_chave(el, chave, params)
+            if chave_val:
+                row = {}
+                for col_idx, col_name in mapa:
+                    p = params.get(col_name)
+                    row[col_name] = read_param(p) if p else ""
+                revit_dict[chave_val] = row
+            if especiais:
+                row_esp = {}
+                for col_idx, col_name in especiais:
+                    row_esp[col_name] = nome_familia(el) if _is_col(col_name, COL_FAM) else nome_tipo(el)
+                id_dict[str(el.Id.IntegerValue)] = row_esp
 
         # Varrer TODAS as linhas, modificar so as com codigo Revit valido
         # Titulos, cabecalhos e linhas vazias ficam intactos
         novas = []; ok = 0
         for linha in self._linhas:
             nova = list(linha)
-            key  = nova[chave_idx].strip() if chave_idx < len(nova) else ""
+            key  = self._valor_chave_excel(nova, chave, chave_idx)
             if key and key in revit_dict:
                 for col_idx, col_name in mapa:
                     while len(nova) <= col_idx: nova.append("")
                     nova[col_idx] = revit_dict[key].get(col_name, "")
                     ok += 1
+            # Family / Type pela coluna ID
+            if especiais and id_idx is not None and id_idx < len(nova):
+                eid = _norm_id(nova[id_idx])
+                if eid and eid in id_dict:
+                    for col_idx, col_name in especiais:
+                        while len(nova) <= col_idx: nova.append("")
+                        nova[col_idx] = id_dict[eid].get(col_name, "")
+                        ok += 1
             novas.append(nova)
 
         try:

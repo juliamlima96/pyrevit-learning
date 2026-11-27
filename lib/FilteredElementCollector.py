@@ -39,7 +39,24 @@ doc    = __revit__.ActiveUIDocument.Document #type:Document
 # | FilteredElementCollector(doc) | OfCategory                      |  N               | WhereElement<Is/IsNot>ElementType | ToElements/ToElementIds
 # | Provide doc of the project    | Apply Filter by BuiltInCategory | Apply Filter by Class | Filter Instance/Types             | Convert to a list of Elements or Ids
 
+#Categories
+elements_doc = FilteredElementCollector(doc).OfClass(FamilySymbol).ToElements()
 
+# only model categories
+elements_doc = [e for e in elements_doc
+                if e.Category and e.Category.CategoryType == CategoryType.Model]
+
+categories = sorted(set(e.Category.Name for e in elements_doc))
+
+#select category
+select_category = forms.SelectFromList.show(categories, title="Select Category to Transfer")
+
+#get elements of that category
+category_elems = [e for e in elements_doc if e.Category and e.Category.Name == select_category]
+for e in category_elems:
+    fam_name = e.Family.Name if e.Family else "<sem família>"
+    type_name = Element.Name.GetValue(e)
+    print("Family: {}, Type: {}".format(fam_name, type_name))
 
 # Get Instance Elements with OfCategory
 all_rooms        = FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_Rooms).ToElements()
